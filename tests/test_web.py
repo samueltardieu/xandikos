@@ -1168,6 +1168,48 @@ END:VCALENDAR\r
 """
 
 
+class UidConflictHrefTests(unittest.TestCase):
+    def test_put_returns_existing_href_under_mount_prefix(self):
+        from io import BytesIO
+        from wsgiref.util import setup_testing_defaults
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SingleUserFilesystemBackend(directory)
+            backend.create_principal("/user", create_defaults=True)
+            path = "/user/calendars/calendar"
+            cal = backend.get_resource(path)
+            cal.store.import_one("original #1%.ics", "text/calendar", [SCHEDULING_BASE])
+            before = b"".join(
+                asyncio.run(cal.get_member("original #1%.ics").get_body())
+            )
+            app = XandikosApp(backend, "/user/")
+            environ = {
+                "SCRIPT_NAME": "/radicale",
+                "PATH_INFO": path + "/different.ics",
+                "REQUEST_METHOD": "PUT",
+                "CONTENT_TYPE": "text/calendar",
+                "CONTENT_LENGTH": str(len(SCHEDULING_BASE)),
+                "wsgi.input": BytesIO(SCHEDULING_BASE),
+            }
+            setup_testing_defaults(environ)
+            status = []
+            body = b"".join(app(environ, lambda code, headers: status.append(code)))
+            self.assertEqual(["412 Precondition Failed"], status)
+            error = webdav.ET.fromstring(body)
+            self.assertEqual(
+                "/radicale/user/calendars/calendar/original%20%231%25.ics",
+                error.findtext(
+                    "{urn:ietf:params:xml:ns:caldav}no-uid-conflict/{DAV:}href"
+                ),
+            )
+            with self.assertRaises(KeyError):
+                cal.get_member("different.ics")
+            self.assertEqual(
+                before,
+                b"".join(asyncio.run(cal.get_member("original #1%.ics").get_body())),
+            )
+
+
 class SupportedCalendarComponentSetTests(unittest.TestCase):
     """RFC 4791 section 5.2.3 restrictions on stored component types."""
 
@@ -2300,6 +2342,63 @@ class InboxAutoProcessingTests(unittest.TestCase):
             self._calendar_events("/alice"),
         )
 
+    def _alice_work_calendar(self) -> CalendarCollection:
+        from xandikos.store import STORE_TYPE_CALENDAR
+
+        cal = self.backend.create_collection("/alice/calendars/work")
+        cal.store.set_type(STORE_TYPE_CALENDAR)
+        resource = self.backend.get_resource(cal.relpath)
+        assert isinstance(resource, CalendarCollection)
+        return resource
+
+    def _deliver_accepted_reply(self) -> None:
+        from xandikos.web import ScheduleInbox
+
+        inbox = self.backend.get_resource("/alice/inbox")
+        assert isinstance(inbox, ScheduleInbox)
+        reply = self.INVITATION.replace(
+            b"BEGIN:VEVENT", b"METHOD:REPLY\r\nBEGIN:VEVENT"
+        ).replace(b"PARTSTAT=NEEDS-ACTION", b"PARTSTAT=ACCEPTED")
+        asyncio.run(inbox.create_member("reply.ics", [reply], "text/calendar"))
+        self.assertIn(b"METHOD:REPLY", b"".join(inbox.store._get_raw("reply.ics")))
+
+    def _assert_reply_updates_work_calendar(self):
+        cal = self._alice_work_calendar()
+        cal.store.import_one("event.ics", "text/calendar", [self.INVITATION])
+        self._deliver_accepted_reply()
+        self.assertIn(b"PARTSTAT=ACCEPTED", b"".join(cal.store._get_raw("event.ics")))
+        self.assertEqual([], self._calendar_events("/alice"))
+
+    def test_reply_updates_non_default_organiser_calendar(self):
+        self._assert_reply_updates_work_calendar()
+
+    def test_reply_updates_organiser_calendar_without_default(self):
+        self.backend.get_principal("/alice").set_schedule_default_calendar_url(None)
+        self._assert_reply_updates_work_calendar()
+
+    def test_reply_does_not_update_ambiguous_uid(self):
+        calendars = (self._alice_calendar(), self._alice_work_calendar())
+        for cal in calendars:
+            cal.store.import_one("event.ics", "text/calendar", [self.INVITATION])
+        self._deliver_accepted_reply()
+        for cal in calendars:
+            self.assertIn(
+                b"PARTSTAT=NEEDS-ACTION", b"".join(cal.store._get_raw("event.ics"))
+            )
+
+    def test_reply_does_not_update_another_principals_calendar(self):
+        # Even if the organiser's configured home resolves outside their own
+        # hierarchy, a calendar owned by another principal is not eligible.
+        self.backend.get_principal("/alice").set_calendar_home_set(
+            ["calendars", "/bob/calendars"]
+        )
+        cal = self._bob_calendar()
+        cal.store.import_one("event.ics", "text/calendar", [self.INVITATION])
+        self._deliver_accepted_reply()
+        self.assertIn(
+            b"PARTSTAT=NEEDS-ACTION", b"".join(cal.store._get_raw("event.ics"))
+        )
+
     def test_cancel_with_no_existing_copy_is_noop(self):
         # Bob never had alice's event — CANCEL arrives anyway. Nothing
         # to cancel locally; inbox copy still records what happened.
@@ -2757,6 +2856,53 @@ class AttendeeWriteRestrictionTests(unittest.TestCase):
         # Should not raise — the only diff is bob's own PARTSTAT.
         self._put(accepted)
 
+    def _rsvp_with_fields(self, original_fields, submitted_fields):
+        def replace_fields(body, fields):
+            return body.replace(b"SEQUENCE:1\r\n", fields)
+
+        self._bob_calendar().store.import_one(
+            "event.ics",
+            "text/calendar",
+            [replace_fields(self.INVITATION, original_fields)],
+        )
+        return self._put(
+            replace_fields(self.INVITATION, submitted_fields).replace(
+                b"PARTSTAT=NEEDS-ACTION:mailto:bob@example.com",
+                b"PARTSTAT=ACCEPTED:mailto:bob@example.com",
+            )
+        )
+
+    def test_rsvp_preserves_empty_description(self):
+        rewritten = self._rsvp_with_fields(
+            b"SEQUENCE:1\r\nDESCRIPTION:\r\n", b"SEQUENCE:1\r\n"
+        )
+        (event,) = Calendar.from_ical(b"".join(rewritten)).walk("VEVENT")
+        self.assertIn("DESCRIPTION", event)
+        self.assertEqual("", str(event["DESCRIPTION"]))
+
+    def test_rsvp_preserves_description_whitespace_and_sequence_zero(self):
+        rewritten = self._rsvp_with_fields(
+            b"SEQUENCE:0\r\nDESCRIPTION:Notes\\n\r\n", b"DESCRIPTION:Notes\r\n"
+        )
+        (event,) = Calendar.from_ical(b"".join(rewritten)).walk("VEVENT")
+        self.assertEqual("Notes\n", str(event["DESCRIPTION"]))
+        self.assertEqual(0, event["SEQUENCE"])
+        self.assertEqual("ACCEPTED", event["ATTENDEE"][0].params["PARTSTAT"])
+
+    def test_rsvp_keeps_absent_fields_absent(self):
+        rewritten = self._rsvp_with_fields(b"", b"SEQUENCE:0\r\nDESCRIPTION: \r\n")
+        (event,) = Calendar.from_ical(b"".join(rewritten)).walk("VEVENT")
+        self.assertNotIn("DESCRIPTION", event)
+        self.assertNotIn("SEQUENCE", event)
+
+    def test_rsvp_cannot_omit_nonempty_description(self):
+        with self.assertRaises(webdav.ForbiddenPrecondition):
+            self._rsvp_with_fields(b"SEQUENCE:0\r\nDESCRIPTION:Notes\r\n", b"")
+
+    def test_rsvp_cannot_omit_nonzero_sequence(self):
+        with self.assertRaises(webdav.ForbiddenPrecondition):
+            self._rsvp_with_fields(b"SEQUENCE:3\r\n", b"")
+
     def test_dtstart_change_rejected(self):
         self._seed()
         moved = self.INVITATION.replace(
@@ -2764,8 +2910,9 @@ class AttendeeWriteRestrictionTests(unittest.TestCase):
         )
         with self.assertRaises(webdav.PreconditionFailure) as ctx:
             self._put(moved)
+        self.assertEqual("403 Forbidden", ctx.exception.statuscode)
         self.assertEqual(
-            "{urn:ietf:params:xml:ns:caldav}attendee-allowed",
+            "{urn:ietf:params:xml:ns:caldav}allowed-attendee-scheduling-object-change",
             ctx.exception.precondition,
         )
 
@@ -3253,7 +3400,7 @@ class AttendeeDelegationTests(unittest.TestCase):
                 )
             )
         self.assertEqual(
-            "{urn:ietf:params:xml:ns:caldav}attendee-allowed",
+            "{urn:ietf:params:xml:ns:caldav}allowed-attendee-scheduling-object-change",
             ctx.exception.precondition,
         )
 

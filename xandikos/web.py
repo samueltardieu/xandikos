@@ -37,6 +37,7 @@ import socket
 import urllib.parse
 import uuid
 from collections.abc import Iterable, Iterator
+from copy import deepcopy
 from email.utils import parseaddr
 from dulwich.web import make_wsgi_chain
 from dulwich.server import DictBackend
@@ -299,6 +300,28 @@ def extract_strong_etag(etag: str | None) -> str | None:
     return etag.strip('"')
 
 
+class UidConflictPrecondition(webdav.PreconditionFailure):
+    """Report the existing calendar object for RFC 4791 no-uid-conflict."""
+
+    def __init__(self, collection_path: str | None, existing_name: str) -> None:
+        super().__init__(
+            "{%s}no-uid-conflict" % caldav.NAMESPACE, "UID already in use."
+        )
+        self.collection_path = collection_path
+        self.existing_name = existing_name
+
+    def error_element(self, environ) -> webdav.ET.Element:
+        error = super().error_element(environ)
+        if self.collection_path is not None:
+            prefix = environ.get("SCRIPT_NAME", "").rstrip("/")
+            collection = urllib.parse.quote(self.collection_path.strip("/"), safe="/")
+            name = urllib.parse.quote(self.existing_name, safe="")
+            webdav.ET.SubElement(error, "{DAV:}href").text = (
+                f"{prefix}/{collection}/{name}" if collection else f"{prefix}/{name}"
+            )
+        return error
+
+
 class ObjectResource(webdav.Resource):
     """Object resource."""
 
@@ -359,8 +382,9 @@ class ObjectResource(webdav.Resource):
             error_tag, error_message = get_validation_error(exc)
             raise webdav.PreconditionFailure(error_tag, error_message) from exc
         except DuplicateUidError as exc:
-            raise webdav.PreconditionFailure(
-                "{%s}no-uid-conflict" % caldav.NAMESPACE, "UID already in use."
+            raise UidConflictPrecondition(
+                self._parent.relpath if self._parent is not None else None,
+                exc.existing_name,
             ) from exc
         except InvalidFileNameError as exc:
             raise webdav.ForbiddenError(exc.reason) from exc
@@ -645,9 +669,7 @@ class StoreBasedCollection:
             error_tag, error_message = get_validation_error(exc)
             raise webdav.PreconditionFailure(error_tag, error_message) from exc
         except DuplicateUidError as exc:
-            raise webdav.PreconditionFailure(
-                "{%s}no-uid-conflict" % caldav.NAMESPACE, "UID already in use."
-            ) from exc
+            raise UidConflictPrecondition(self.relpath, exc.existing_name) from exc
         except InvalidFileNameError as exc:
             raise webdav.ForbiddenError(exc.reason) from exc
         except OutOfSpaceError as exc:
@@ -960,7 +982,7 @@ class ScheduleInbox(StoreBasedCollection, scheduling.ScheduleInbox):
         contents: Iterable[bytes],
         content_type: str,
     ) -> None:
-        """Auto-apply the just-stored iTIP message to the default calendar.
+        """Auto-apply the just-stored iTIP message to the recipient's calendar.
 
         RFC 6638 §3.1: when an iTIP message lands in a principal's
         schedule-inbox, the server should mirror its semantics into
@@ -969,14 +991,13 @@ class ScheduleInbox(StoreBasedCollection, scheduling.ScheduleInbox):
 
         - REQUEST → upsert into the default calendar, preserving any
           existing PARTSTAT on attendees we already know about.
-        - CANCEL → mark the matching local copy STATUS:CANCELLED.
+        - CANCEL → mark the matching copy in the default calendar
+          STATUS:CANCELLED.
         - REPLY → update the sender's ATTENDEE PARTSTAT on the
-          organiser's stored copy.
+          organiser's stored copy, which may be in a non-default calendar.
 
-        The inbox copy itself is the canonical record of what
-        arrived; we don't roll it back if auto-processing fails. If
-        no default calendar is configured we silently skip — clients
-        can still find the message in the inbox.
+        The inbox copy is retained even if auto-processing cannot apply it.
+        Without a default calendar, REQUEST and CANCEL are not auto-applied.
         """
         if content_type != "text/calendar":
             return
@@ -1002,6 +1023,18 @@ class ScheduleInbox(StoreBasedCollection, scheduling.ScheduleInbox):
             )
             return
 
+        uid = itip.itip_uid(parsed)
+        if uid is None:
+            logger.info(
+                "Inbox auto-apply skipping %s iTIP %s: no UID in payload", name, method
+            )
+            return
+
+        if method == "REPLY":
+            existing = await self._find_organiser_copy(uid, parsed)
+            await self._apply_reply(parsed, uid, existing)
+            return
+
         calendar = self._default_calendar()
         if calendar is None:
             logger.info(
@@ -1010,20 +1043,59 @@ class ScheduleInbox(StoreBasedCollection, scheduling.ScheduleInbox):
                 method,
             )
             return
-        uid = itip.itip_uid(parsed)
-        if uid is None:
-            logger.info(
-                "Inbox auto-apply skipping %s iTIP %s: no UID in payload", name, method
-            )
-            return
         existing = await _find_calendar_member_by_uid(calendar, uid)
-
         if method == "REQUEST":
             await self._apply_request(calendar, parsed, existing, uid)
         elif method == "CANCEL":
             await self._apply_cancel(parsed, uid, existing)
-        elif method == "REPLY":
-            await self._apply_reply(parsed, uid, existing)
+
+    async def _find_organiser_copy(
+        self, uid: str, reply: Calendar
+    ) -> "tuple[str, ObjectResource, Calendar] | None":
+        owning = self._owning_principal()
+        if owning is None:
+            return None
+        principal_path, principal = owning
+        organiser = _organiser_address(reply)
+        if (
+            organiser is None
+            or organiser not in principal.get_calendar_user_address_set()
+        ):
+            return None
+
+        match = None
+        seen: set[str] = set()
+        for home in principal.get_calendar_home_set():
+            home_resource = self.backend.get_resource(
+                posixpath.join(principal_path, home)
+            )
+            if not isinstance(home_resource, webdav.Collection):
+                continue
+            pending = [res for _, res in home_resource.members()]
+            while pending:
+                cal = pending.pop()
+                if isinstance(cal, CollectionSetResource) and not isinstance(
+                    cal, Principal
+                ):
+                    pending.extend(res for _, res in cal.members())
+                if (
+                    not isinstance(cal, CalendarCollection)
+                    or cal.get_owner() != principal_path
+                ):
+                    continue
+                if cal.relpath in seen:
+                    continue
+                seen.add(cal.relpath)
+                candidate = await _find_calendar_member_by_uid(cal, uid)
+                if candidate is None or _organiser_address(candidate[2]) != organiser:
+                    continue
+                if match is not None:
+                    logger.info(
+                        "Inbox auto-apply: REPLY for %s matches multiple calendars", uid
+                    )
+                    return None
+                match = candidate
+        return match
 
     def _default_calendar(self) -> "CalendarCollection | None":
         owning = self._owning_principal()
@@ -1717,6 +1789,7 @@ class CalendarCollection(StoreBasedCollection, caldav.Calendar):
                 and itip.replies_server_scheduled(old_cal)
                 and itip.replies_server_scheduled(new_cal)
             ):
+                rewrite_needed |= _preserve_equivalent_rsvp_fields(old_cal, new_cal)
                 self._reject_unauthorised_attendee_change(
                     new_cal, old_cal, own_addresses, new_delegates
                 )
@@ -1768,8 +1841,9 @@ class CalendarCollection(StoreBasedCollection, caldav.Calendar):
             old_cal, mask_own_attendee_params=mask, skip_attendees=skip
         )
         if new_masked != old_masked:
-            raise webdav.PreconditionFailure(
-                "{%s}attendee-allowed" % caldav.NAMESPACE,
+            # RFC 6638 §3.2.4.4 defines the XML precondition and HTTP status.
+            raise webdav.ForbiddenPrecondition(
+                "{%s}allowed-attendee-scheduling-object-change" % caldav.NAMESPACE,
                 "Attendees may only modify their own ATTENDEE entry "
                 "(or add delegates via DELEGATED-FROM); other event "
                 "properties are organiser-owned (RFC 6638 §3.1).",
@@ -2065,6 +2139,58 @@ def _delegates_of(cal: Calendar, own_addresses: set[str]) -> set[str]:
             if any(str(src) in own_addresses for src in sources):
                 out.add(str(a))
     return out
+
+
+def _preserve_equivalent_rsvp_fields(old_cal: Calendar, new_cal: Calendar) -> bool:
+    """Keep the original fields when an attendee only rewrites their representation.
+
+    Only match unambiguous VEVENTs by UID and recurrence ID. Do not change
+    the general scheduling signature or accept any other property differences.
+    """
+
+    def events_by_key(cal):
+        grouped = {}
+        for event in cal.walk("VEVENT"):
+            uid = event.get("UID")
+            if uid is None:
+                continue
+            rid = event.get("RECURRENCE-ID")
+            key = (str(uid), rid.to_ical() if rid is not None else None)
+            grouped.setdefault(key, []).append(event)
+        return grouped
+
+    changed = False
+    old_events = events_by_key(old_cal)
+    for key, new_events in events_by_key(new_cal).items():
+        old = old_events.get(key, [])
+        if len(old) != 1 or len(new_events) != 1:
+            continue
+        previous, submitted = old[0], new_events[0]
+        for field in ("DESCRIPTION", "SEQUENCE"):
+            before, after = previous.get(field), submitted.get(field)
+            if isinstance(before, list) or isinstance(after, list):
+                continue
+            before_params = before.params if before is not None else {}
+            after_params = after.params if after is not None else {}
+            if before_params != after_params:
+                continue
+            if (before is None) == (after is None) and before == after:
+                continue
+            if field == "DESCRIPTION":
+                equivalent = (str(before).strip() if before is not None else "") == (
+                    str(after).strip() if after is not None else ""
+                )
+            else:
+                equivalent = (before is None and after == 0) or (
+                    after is None and before == 0
+                )
+            if equivalent:
+                if before is None:
+                    submitted.pop(field, None)
+                else:
+                    submitted[field] = deepcopy(before)
+                changed = True
+    return changed
 
 
 def _own_attendee_address(cal: Calendar, own_addresses: set[str]) -> str | None:
